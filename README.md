@@ -1,6 +1,6 @@
 # OAuth Debug Proxy - F5 BIG-IP iApp
 
-**Template version:** v1.0.0  
+**Template version:** v1.0.1  
 **Target platform:** F5 BIG-IP 17.5.5.11 (LTM + APM)
 
 An iApp template that builds a self-contained debugging setup for the OAuth/OpenID Connect traffic of the **BIG-IP APM OAuth client**. It puts a transparent HTTPS proxy between APM and your OAuth server (for example Authentik, Keycloak or Entra ID), captures every request and response, decodes the JWTs it sees, and shows everything on a dark web dashboard.
