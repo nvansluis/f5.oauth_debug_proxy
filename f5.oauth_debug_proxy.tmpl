@@ -1,0 +1,1164 @@
+sys application template oauth_debug_proxy {
+    actions {
+        definition {
+            html-help {
+<p>OAuth Debug Proxy iApp. Creates the DNS resolver, data groups, iRules and the
+three virtual servers (proxy, DNS, dashboard) used to capture and inspect OAuth
+token traffic from the APM OAuth client.</p>
+<p>WARNING: the dashboard exposes OAuth tokens and user data in clear text.
+Use for troubleshooting only and remove the application service afterwards.</p>
+            }
+            implementation {
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# OAuth Debug Proxy - implementation
+# Target: F5 BIG-IP 17.x (LTM + APM)
+# ---------------------------------------------------------------------------
+
+# --- helpers ----------------------------------------------------------------
+proc oad_valid_ipv4 {ip} {
+    if {![regexp {^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$} $ip -> a b c d]} {
+        return 0
+    }
+    foreach o [list $a $b $c $d] {
+        scan $o %d n
+        if {$n > 255} { return 0 }
+    }
+    return 1
+}
+
+# Accepts "a.b.c.d" or "a.b.c.d/len". Returns "a.b.c.d/len" (a bare address
+# becomes /32) or an empty string when the input is not valid.
+proc oad_normalize_net {value} {
+    set value [string trim $value]
+    if {[regexp {^([0-9.]+)/(\d{1,2})$} $value -> ip len]} {
+        if {[oad_valid_ipv4 $ip] && $len <= 32} { return "$ip/$len" }
+        return ""
+    }
+    if {[oad_valid_ipv4 $value]} { return "$value/32" }
+    return ""
+}
+
+# --- input ------------------------------------------------------------------
+set proxy_ip     [string trim $::vs_proxy__ip]
+set dns_ip       [string trim $::vs_dns__ip]
+set dashboard_ip [string trim $::vs_dashboard__ip]
+set clientssl    [string trim $::vs_dashboard__clientssl_profile]
+set resolver     [string trim $::vs_proxy__resolver]
+set strip_port   [string tolower [string trim $::vs_proxy__strip_https_port]]
+if {$strip_port ne "yes" && $strip_port ne "no"} {
+    error "Strip :443 option must be 'yes' or 'no': '$strip_port'"
+}
+
+set timeout_s [string trim $::vs_proxy__timeout_seconds]
+if {![string is integer -strict $timeout_s] || $timeout_s < 1 || $timeout_s > 60} {
+    error "Timeout must be a whole number of seconds between 1 and 60: '$timeout_s'"
+}
+set timeout_ms [expr {$timeout_s * 1000}]
+
+# The forwarder resolver must be a full path to an existing DNS resolver.
+# It must NOT be dns_resolver_oauth_debug (that would create a DNS loop).
+if {![regexp {^/[^/ ]+/[^ ]+$} $resolver]} {
+    error "Resolver must be a full path such as /Common/f5-aws-dns: '$resolver'"
+}
+if {[string match "*/dns_resolver_oauth_debug" $resolver]} {
+    error "The forwarder resolver must not be dns_resolver_oauth_debug (DNS loop)."
+}
+if {[catch {tmsh::get_config net dns-resolver $resolver} err]} {
+    error "DNS resolver '$resolver' was not found: $err"
+}
+
+foreach {label value} [list "proxy IP" $proxy_ip "DNS IP" $dns_ip "dashboard IP" $dashboard_ip] {
+    if {![oad_valid_ipv4 $value]} {
+        error "Invalid IPv4 address for $label: '$value'"
+    }
+}
+if {$proxy_ip eq $dns_ip || $proxy_ip eq $dashboard_ip || $dns_ip eq $dashboard_ip} {
+    error "The proxy, DNS and dashboard virtual server addresses must all be different."
+}
+
+set allowed [list]
+foreach row $::vs_dashboard__allow_sources {
+    # A table row may arrive as "source <value>" (name/value pairs) or as just
+    # the column value(s). Accept both.
+    # The row can also be wrapped in extra braces and contain newlines, e.g.
+    # "{\nsource 192.0.2.0/24\n}", so unwrap and trim until it is stable.
+    set src [string trim $row]
+    while {[llength $src] == 1 && $src ne [lindex $src 0]} {
+        set src [string trim [lindex $src 0]]
+    }
+    if {[llength $src] == 2 && [lindex $src 0] eq "source"} {
+        set src [lindex $src 1]
+    }
+    set src [string trim $src]
+    set net [oad_normalize_net $src]
+    if {$net eq ""} {
+        error "Invalid dashboard source address or network: '$src' (raw row: '$row')"
+    }
+    lappend allowed $net
+}
+if {[llength $allowed] == 0} {
+    error "At least one source address or network is required for the dashboard."
+}
+
+# --- DNS resolver -----------------------------------------------------------
+tmsh::create "net dns-resolver dns_resolver_oauth_debug \
+    cache-size 10bytes \
+    forward-zones add \{ . \{ nameservers add \{ ${dns_ip}:domain \{ \} \} \} \} \
+    randomize-query-name-case no \
+    route-domain 0 \
+    use-ipv6 no \
+    use-tcp no"
+
+# --- data groups ------------------------------------------------------------
+set recs ""
+foreach net $allowed { append recs "$net \{ \} " }
+tmsh::create "ltm data-group internal dbg_dashboard_allow type ip records add \{ $recs \}"
+
+tmsh::create "ltm data-group internal dns_static_answer type ip records add \{ ${proxy_ip}/32 \{ data 0 \} \}"
+
+# --- iRules -----------------------------------------------------------------
+# PLACEHOLDERS: the real iRule bodies are pasted here once they are available.
+# The resolver used by the forwarder to find the real OAuth server is taken
+# from the input (placeholder @@RESOLVER@@ is replaced below).
+set rule_forwarder_tmpl {
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+when RULE_INIT {
+    set static::rt_resolver  "@@RESOLVER@@"
+    set static::rt_cache_ttl 60
+}
+
+when HTTP_REQUEST priority 100 {
+    set host [string tolower [lindex [split [HTTP::host] ":"] 0]]
+
+    set ip [table lookup -subtable oauth_dns $host]
+    if { $ip eq "" } {
+        set result [RESOLVER::name_lookup $static::rt_resolver $host a]
+        foreach rr [RESOLVER::summarize $result] {
+            if { [regexp {\sIN\s+A\s+(\d+\.\d+\.\d+\.\d+)$} $rr -> found] } {
+                set ip $found
+                break
+            }
+        }
+        if { [regexp {^\d+\.\d+\.\d+\.\d+$} $ip] } {
+            table set -subtable oauth_dns $host $ip $static::rt_cache_ttl $static::rt_cache_ttl
+        }
+    }
+
+    if { ![regexp {^\d+\.\d+\.\d+\.\d+$} $ip] || $ip eq [IP::local_addr] } {
+        log local0. "oauth route: no usable IP address for '$host' (result: '$ip')"
+        HTTP::respond 502 content "Upstream resolve failed" noserver
+        return
+    }
+
+    node $ip 443
+}
+}
+set rule_forwarder [string map [list @@RESOLVER@@ $resolver] $rule_forwarder_tmpl]
+set rule_strip_port {
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+when HTTP_REQUEST priority 200 {
+    # Remove ':443' from the end of the Host header
+    set h [HTTP::host]
+    if { [regsub {:443$} $h "" newhost] } {
+        HTTP::header replace Host $newhost
+    }
+
+    # Request line in absolute form (https://host:443/path): remove ':443' there too
+    set u [HTTP::uri]
+    if { [regsub {^(https?://[^/]+):443(/|$)} $u {\1\2} newuri] } {
+        HTTP::uri $newuri
+    }
+}
+}
+# @@TIMEOUT_MS@@ is replaced below with the timeout from the input.
+set rule_capture_tmpl {
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+when RULE_INIT {
+    set static::dbg_sub      "oauth_dbg"
+    set static::dbg_ttl      3600
+    set static::dbg_maxbody  16384
+    set static::dbg_maxval   6000
+    set static::dbg_mask     [list authorization proxy-authorization cookie set-cookie x-api-key]
+    set static::dbg_timeout_ms @@TIMEOUT_MS@@
+}
+
+proc b64u_decode { s } {
+    set s [string map {- + _ /} $s]
+    switch [expr {[string length $s] % 4}] {
+        2 { append s "==" }
+        3 { append s "=" }
+    }
+    if { [catch { b64decode $s } out] } { return "" }
+    return $out
+}
+
+proc jwt_split { tok } {
+    set p [split $tok "."]
+    if { [llength $p] != 3 } { return "" }
+    set h [call b64u_decode [lindex $p 0]]
+    set b [call b64u_decode [lindex $p 1]]
+    if { ![string match "\{*" $h] || ![string match "\{*" $b] } { return "" }
+    return [list $h $b]
+}
+
+proc mask_form { body } {
+    set out {}
+    foreach kv [split $body "&"] {
+        set k [string tolower [lindex [split $kv "="] 0]]
+        if { [lsearch -exact {client_secret code code_verifier refresh_token password assertion client_assertion} $k] >= 0 } {
+            lappend out "[lindex [split $kv =] 0]=***"
+        } else {
+            lappend out $kv
+        }
+    }
+    return [join $out "&"]
+}
+
+proc store_rec { seq ts client method host uri status rqh rsh rqb rsb jwts } {
+    set m $static::dbg_maxval
+    set jw {}
+    foreach j $jwts {
+        lappend jw [list [lindex $j 0] [string range [lindex $j 1] 0 $m] [string range [lindex $j 2] 0 $m]]
+    }
+    set rec [list $ts $client $method $host $uri $status $rqh $rsh [string range $rqb 0 $m] [string range $rsb 0 $m] $jw]
+    table set -subtable $static::dbg_sub "r:$seq" $rec $static::dbg_ttl $static::dbg_ttl
+}
+
+when HTTP_REQUEST priority 50 {
+    # Watchdog: runs before the forwarder (priority 100), so the time spent on
+    # the upstream DNS lookup is included. Only the path is logged, never the
+    # query string (it can contain authorization codes).
+    if { [info exists dbg_timer] } { catch { after cancel $dbg_timer } }
+    set dbg_t0 [clock clicks -milliseconds]
+    set dbg_wd_what "[HTTP::method] [HTTP::host][HTTP::path] from [IP::client_addr]"
+    set dbg_srv "not resolved yet"
+    set dbg_timer [after $static::dbg_timeout_ms [list log local0.notice "OAuth debug proxy: no response within [expr {$static::dbg_timeout_ms / 1000}]s for $dbg_wd_what, upstream: not resolved yet (name lookup pending or failed)"]]
+}
+
+when HTTP_REQUEST priority 150 {
+    # Runs after the forwarder (priority 100). The forwarder caches the IP it
+    # resolved in the table 'oauth_dns' (key: lower-case host name).
+    set dbg_srv [table lookup -notouch -subtable oauth_dns [string tolower [lindex [split [HTTP::host] ":"] 0]]]
+    if { $dbg_srv eq "" } { set dbg_srv "not resolved" }
+    if { [info exists dbg_timer] && [info exists dbg_t0] } {
+        catch { after cancel $dbg_timer }
+        set dbg_elapsed [expr {[clock clicks -milliseconds] - $dbg_t0}]
+        set dbg_left [expr {$static::dbg_timeout_ms - $dbg_elapsed}]
+        if { $dbg_left < 1 } {
+            log local0.notice "OAuth debug proxy: name lookup finished after ${dbg_elapsed} ms (limit $static::dbg_timeout_ms ms) for $dbg_wd_what, upstream $dbg_srv"
+        } else {
+            set dbg_timer [after $dbg_left [list log local0.notice "OAuth debug proxy: no response within [expr {$static::dbg_timeout_ms / 1000}]s for $dbg_wd_what, upstream $dbg_srv"]]
+        }
+    }
+}
+
+when HTTP_REQUEST {
+    set dbg_seq    [table incr -subtable $static::dbg_sub seq]
+    set dbg_ts     [clock seconds]
+    set dbg_client "[IP::client_addr]:[TCP::client_port]"
+    set dbg_method [HTTP::method]
+    set dbg_host   [HTTP::host]
+    set dbg_uri    [HTTP::uri]
+    set dbg_jwts   {}
+    set dbg_rqb    ""
+    set dbg_rqh    {}
+    foreach h [HTTP::header names] {
+        if { [lsearch -exact $static::dbg_mask [string tolower $h]] >= 0 } {
+            lappend dbg_rqh "$h: ***"
+        } else {
+            lappend dbg_rqh "$h: [join [HTTP::header values $h] {, }]"
+        }
+    }
+    if { [regexp -nocase {^Bearer\s+(\S+)} [HTTP::header value Authorization] -> tok] } {
+        set j [call jwt_split $tok]
+        if { $j ne "" } {
+            lappend dbg_jwts [list "request: Authorization Bearer" [lindex $j 0] [lindex $j 1]]
+        }
+    }
+    set cl [HTTP::header value Content-Length]
+    if { [HTTP::method] eq "POST" && [string is integer -strict $cl] && $cl > 0 && $cl <= $static::dbg_maxbody } {
+        HTTP::collect $cl
+    }
+}
+
+when HTTP_REQUEST_DATA {
+    if { [string match -nocase "*urlencoded*" [HTTP::header value Content-Type]] } {
+        set dbg_rqb [call mask_form [HTTP::payload]]
+    } else {
+        set dbg_rqb "(no form body, not stored)"
+    }
+}
+
+when HTTP_RESPONSE {
+    if { [info exists dbg_timer] } {
+        catch { after cancel $dbg_timer }
+        unset dbg_timer
+    }
+    if { [info exists dbg_t0] } {
+        set dbg_ms [expr {[clock clicks -milliseconds] - $dbg_t0}]
+        if { $dbg_ms >= $static::dbg_timeout_ms } {
+            log local0.notice "OAuth debug proxy: slow response, ${dbg_ms} ms (limit $static::dbg_timeout_ms ms) for $dbg_wd_what, upstream $dbg_srv, status [HTTP::status]"
+        }
+    }
+    if { ![info exists dbg_seq] } { return }
+    set dbg_status [HTTP::status]
+    set dbg_rsh {}
+    foreach h [HTTP::header names] {
+        if { [lsearch -exact $static::dbg_mask [string tolower $h]] >= 0 } {
+            lappend dbg_rsh "$h: ***"
+        } else {
+            lappend dbg_rsh "$h: [join [HTTP::header values $h] {, }]"
+        }
+    }
+    set cl [HTTP::header value Content-Length]
+    if { [string is integer -strict $cl] && $cl > 0 && $cl <= $static::dbg_maxbody && ![HTTP::header exists Content-Encoding] } {
+        HTTP::collect $cl
+    } else {
+        call store_rec $dbg_seq $dbg_ts $dbg_client $dbg_method $dbg_host $dbg_uri $dbg_status $dbg_rqh $dbg_rsh $dbg_rqb "(body not collected: empty, chunked, compressed or too large)" $dbg_jwts
+    }
+}
+
+when CLIENT_CLOSED {
+    if { [info exists dbg_timer] } { catch { after cancel $dbg_timer } }
+}
+
+when HTTP_RESPONSE_DATA {
+    set body [HTTP::payload]
+    set pats [list access_token {"access_token"\s*:\s*"([^"]+)"} id_token {"id_token"\s*:\s*"([^"]+)"}]
+    foreach { name pat } $pats {
+        if { [regexp $pat $body -> tok] } {
+            set j [call jwt_split $tok]
+            if { $j ne "" } {
+                lappend dbg_jwts [list "response: $name" [lindex $j 0] [lindex $j 1]]
+            }
+        }
+    }
+    set rsb [regsub -all {("(?:access_token|id_token|refresh_token)"\s*:\s*")[^"]+(")} $body {\1***\2}]
+    call store_rec $dbg_seq $dbg_ts $dbg_client $dbg_method $dbg_host $dbg_uri $dbg_status $dbg_rqh $dbg_rsh $dbg_rqb $rsb $dbg_jwts
+}
+}
+set rule_capture [string map [list @@TIMEOUT_MS@@ $timeout_ms] $rule_capture_tmpl]
+
+set rule_dashboard {
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+# BIG-IP OAuth Token Debugger - Dark Dashboard Edition
+when RULE_INIT {
+    set static::dbg_sub "oauth_dbg"
+
+    set static::dash_html {<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BIG-IP OAuth Token Debugger</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    padding: 30px;
+    background: #101827;
+    color: #e5e7eb;
+    font-family: Arial, sans-serif;
+}
+
+.container {
+    max-width: 1150px;
+    margin: auto;
+}
+
+header {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 25px;
+}
+
+h1 {
+    margin: 0;
+    color: #fff;
+    font-size: 26px;
+}
+
+.subtitle {
+    color: #9ca3af;
+    margin-top: 5px;
+    margin-bottom: 25px;
+}
+
+.status {
+    display: inline-block;
+    padding: 8px 14px;
+    background: #064e3b;
+    color: #6ee7b7;
+    border-radius: 6px;
+    font-weight: bold;
+    margin-bottom: 20px;
+}
+
+.panel {
+    background: #1f2937;
+    border: 1px solid #374151;
+    border-radius: 10px;
+    padding: 20px;
+    margin-bottom: 20px;
+}
+
+h2 {
+    color: #60a5fa;
+    font-size: 18px;
+    border-bottom: 1px solid #374151;
+    padding-bottom: 10px;
+    margin-top: 0;
+}
+
+h4 {
+    margin: 15px 0 6px;
+    font-size: 12px;
+    color: #60a5fa;
+    text-transform: uppercase;
+    letter-spacing: .5px;
+}
+
+details {
+    background: #1f2937;
+    border: 1px solid #374151;
+    border-radius: 10px;
+    margin-bottom: 12px;
+    padding: 14px 16px;
+}
+
+summary {
+    cursor: pointer;
+    font-family: Consolas, monospace;
+    font-size: 13px;
+    color: #a7f3d0;
+    overflow-wrap: anywhere;
+}
+
+summary:hover {
+    color: #60a5fa;
+}
+
+pre {
+    margin: 0;
+    padding: 12px;
+    background: #101827;
+    border: 1px solid #374151;
+    border-radius: 6px;
+    color: #a7f3d0;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+
+.controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 20px;
+}
+
+button {
+    background: #2563eb;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 9px 16px;
+    cursor: pointer;
+    font-weight: bold;
+    font-size: 13px;
+}
+
+button:hover {
+    background: #1d4ed8;
+}
+
+button.clear {
+    background: #991b1b;
+}
+
+button.clear:hover {
+    background: #b91c1c;
+}
+
+label {
+    color: #9ca3af;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+input[type="checkbox"] {
+    accent-color: #3b82f6;
+    vertical-align: middle;
+}
+
+#cnt {
+    color: #6ee7b7;
+    font-size: 13px;
+    font-weight: bold;
+    margin-left: auto;
+}
+
+.footer {
+    color: #6b7280;
+    font-size: 12px;
+    margin-top: 30px;
+}
+
+@media (max-width: 600px) {
+    body {
+        padding: 16px;
+    }
+
+    .panel {
+        padding: 14px;
+    }
+
+    h1 {
+        font-size: 21px;
+    }
+
+    #cnt {
+        margin-left: 0;
+    }
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>BIG-IP OAuth Token Debugger</h1>
+
+<div class="subtitle">
+Access Policy Manager | OAuth / OpenID Connect HTTP Diagnostics
+</div>
+
+<div class="status">&#9679; DEBUGGING ACTIVE</div>
+
+<div class="panel">
+<h2>1. Debug Controls</h2>
+
+<div class="controls">
+<label>
+<input type="checkbox" id="auto" checked>
+Auto-refresh (3s)
+</label>
+
+<button id="ref">Refresh</button>
+<button id="clr" class="clear">Clear</button>
+
+<span id="cnt">Loading...</span>
+</div>
+</div>
+
+<div class="panel">
+<h2>2. HTTP Request History</h2>
+<div id="list"></div>
+</div>
+
+<div class="footer">
+BIG-IP APM OAuth Diagnostics Dashboard<br>
+Read-only diagnostics | Sensitive credentials and tokens may be present in captured request/response data.
+</div>
+
+</div>
+
+<script>
+function el(t,c,x) {
+    var e = document.createElement(t);
+    if(c) e.className = c;
+    if(x !== undefined) e.textContent = x;
+    return e;
+}
+
+function pretty(s) {
+    try {
+        return JSON.stringify(JSON.parse(s),null,2);
+    } catch(e) {
+        return s;
+    }
+}
+
+function when(v) {
+    return new Date(v*1000).toLocaleString();
+}
+
+function pre(title,txt) {
+    var d = el('div');
+    d.appendChild(el('h4','',title));
+    d.appendChild(el('pre','',txt));
+    return d;
+}
+
+function times(p) {
+    var o;
+    try {
+        o = JSON.parse(p);
+    } catch(e) {
+        return '';
+    }
+
+    var r = [];
+
+    ['iat','nbf','exp','auth_time'].forEach(function(k) {
+        if(typeof o[k] === 'number') {
+            r.push(k + ': ' + when(o[k]));
+        }
+    });
+
+    return r.join('\n');
+}
+
+function render(recs) {
+    var box = document.getElementById('list');
+    var open = {};
+
+    var olds = box.querySelectorAll('details[open]');
+
+    for(var i=0;i<olds.length;i++) {
+        open[olds[i].getAttribute('data-id')] = 1;
+    }
+
+    box.textContent = '';
+
+    recs.forEach(function(r) {
+        var d = el('details');
+
+        d.setAttribute('data-id',r.id);
+
+        if(open[r.id]) {
+            d.open = true;
+        }
+
+        d.appendChild(el(
+            'summary',
+            '',
+            when(r.ts) + '  ' +
+            r.method + ' ' +
+            r.host + r.uri +
+            '  ->  ' + r.status
+        ));
+
+        d.appendChild(pre(
+            'Request Headers',
+            r.req_hdrs.join('\n')
+        ));
+
+        if(r.req_body) {
+            d.appendChild(pre(
+                'Request Body',
+                pretty(r.req_body)
+            ));
+        }
+
+        d.appendChild(pre(
+            'Response Headers',
+            r.resp_hdrs.join('\n')
+        ));
+
+        if(r.resp_body) {
+            d.appendChild(pre(
+                'Response Body',
+                pretty(r.resp_body)
+            ));
+        }
+
+        r.jwts.forEach(function(j) {
+
+            d.appendChild(pre(
+                'JWT ' + j.label + ' - Header',
+                pretty(j.header)
+            ));
+
+            d.appendChild(pre(
+                'JWT ' + j.label + ' - Payload',
+                pretty(j.payload)
+            ));
+
+            var t = times(j.payload);
+
+            if(t) {
+                d.appendChild(pre(
+                    'JWT ' + j.label + ' - Timestamps',
+                    t
+                ));
+            }
+        });
+
+        box.appendChild(d);
+    });
+
+    document.getElementById('cnt').textContent =
+        recs.length + ' records';
+}
+
+function load() {
+    fetch('data?n=50',{cache:'no-store'})
+    .then(function(r) {
+        if(!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+    })
+    .then(render)
+    .catch(function(e) {
+        document.getElementById('cnt').textContent =
+            'Error loading data';
+    });
+}
+
+document.getElementById('ref').onclick = load;
+
+document.getElementById('clr').onclick = function() {
+    if(!confirm('Are you sure you want to clear all debug records?')) {
+        return;
+    }
+
+    fetch('clear',{method:'POST'})
+    .then(load);
+};
+
+setInterval(function() {
+    if(document.getElementById('auto').checked) {
+        load();
+    }
+},3000);
+
+load();
+</script>
+
+</body>
+</html>}
+}
+
+proc jesc { s } {
+    regsub -all {[\x00-\x08\x0b\x0c\x0e-\x1f]} $s "" s
+    return [string map [list "\\" "\\\\" "\"" "\\\"" "\n" "\\n" "\r" "\\r" "\t" "\\t"] $s]
+}
+
+proc jarr { l } {
+    set o {}
+    foreach x $l {
+        lappend o "\"[call jesc $x]\""
+    }
+    return "\[[join $o ,]\]"
+}
+
+proc rec_json { id rec } {
+    set jw {}
+
+    foreach j [lindex $rec 10] {
+        lappend jw "\{\"label\":\"[call jesc [lindex $j 0]]\",\"header\":\"[call jesc [lindex $j 1]]\",\"payload\":\"[call jesc [lindex $j 2]]\"\}"
+    }
+
+    return "\{\"id\":$id,\"ts\":[lindex $rec 0],\"client\":\"[call jesc [lindex $rec 1]]\",\"method\":\"[call jesc [lindex $rec 2]]\",\"host\":\"[call jesc [lindex $rec 3]]\",\"uri\":\"[call jesc [lindex $rec 4]]\",\"status\":\"[call jesc [lindex $rec 5]]\",\"req_hdrs\":[call jarr [lindex $rec 6]],\"resp_hdrs\":[call jarr [lindex $rec 7]],\"req_body\":\"[call jesc [lindex $rec 8]]\",\"resp_body\":\"[call jesc [lindex $rec 9]]\",\"jwts\":\[[join $jw ,]\]\}"
+}
+
+when HTTP_REQUEST {
+
+    if { ![class match [IP::client_addr] equals dbg_dashboard_allow] } {
+        HTTP::respond 403 content "Forbidden" noserver
+        return
+    }
+
+    switch -- [HTTP::path] {
+
+        "/" {
+            HTTP::respond 200 content $static::dash_html noserver \
+                Content-Type "text/html; charset=utf-8" \
+                Cache-Control "no-store" \
+                X-Content-Type-Options "nosniff" \
+                Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"
+        }
+
+        "/data" {
+            set n [URI::query [HTTP::uri] n]
+
+            if { ![string is integer -strict $n] || $n < 1 } {
+                set n 50
+            }
+
+            if { $n > 200 } {
+                set n 200
+            }
+
+            set cur [table lookup -notouch -subtable $static::dbg_sub seq]
+
+            if { $cur eq "" } {
+                set cur 0
+            }
+
+            set out {}
+
+            for { set i $cur } {
+                $i > 0 && $i > $cur - 1000 && [llength $out] < $n
+            } { incr i -1 } {
+
+                set rec [table lookup -notouch -subtable $static::dbg_sub "r:$i"]
+
+                if { $rec eq "" } {
+                    continue
+                }
+
+                lappend out [call rec_json $i $rec]
+            }
+
+            HTTP::respond 200 content "\[[join $out ,]\]" noserver \
+                Content-Type "application/json; charset=utf-8" \
+                Cache-Control "no-store"
+        }
+
+        "/clear" {
+            if { [HTTP::method] eq "POST" } {
+                table delete -subtable $static::dbg_sub -all
+                HTTP::respond 204 noserver
+            } else {
+                HTTP::respond 405 content "POST required" noserver
+            }
+        }
+
+        default {
+            HTTP::respond 404 content "Not found" noserver
+        }
+    }
+}
+}
+set rule_dns {
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+proc build_dns_response { q ip ttl } {
+    set len [string length $q]
+    if { $len < 17 } { return "" }
+
+    binary scan $q a2SSSSS id flags qd an ns ar
+    set flags [expr {$flags & 0xFFFF}]
+
+    if { ($flags & 0x8000) || (($flags >> 11) & 0xF) != 0 || $qd != 1 } { return "" }
+
+    set pos 12
+    while { $pos < $len } {
+        binary scan $q "@${pos}c" l
+        set l [expr {$l & 0xFF}]
+        if { $l == 0 } { break }
+        if { $l & 0xC0 } { return "" }
+        incr pos [expr {$l + 1}]
+    }
+    set qend [expr {$pos + 1}]
+    if { $qend + 4 > $len } { return "" }
+
+    binary scan $q "@${qend}SS" qtype qclass
+    set qtype  [expr {$qtype & 0xFFFF}]
+    set qclass [expr {$qclass & 0xFFFF}]
+    set question [string range $q 12 [expr {$qend + 3}]]
+
+    set rflags [expr {0x8000 | ($flags & 0x0100) | 0x0080}]
+
+    if { $qtype == 1 && $qclass == 1 } {
+        set o [split $ip "."]
+        set rdata [binary format cccc [lindex $o 0] [lindex $o 1] [lindex $o 2] [lindex $o 3]]
+        set answer [binary format H4SSISa4 "c00c" 1 1 $ttl 4 $rdata]
+        return [binary format a2SSSSSa*a* $id $rflags 1 1 0 0 $question $answer]
+    }
+    return [binary format a2SSSSSa* $id $rflags 1 0 0 0 $question]
+}
+
+when CLIENT_DATA {
+    set ip [lindex [class names dns_static_answer] 0]
+    if { $ip eq "" } {
+        UDP::drop
+        return
+    }
+    set ip [lindex [split $ip "/"] 0]
+    set ttl [class match -value -- $ip equals dns_static_answer]
+    if { $ttl eq "" } { set ttl 60 }
+
+    set resp [call build_dns_response [UDP::payload] $ip $ttl]
+    if { [string length $resp] > 0 } {
+        UDP::respond $resp
+    }
+    UDP::drop
+}
+}
+
+tmsh::create "ltm rule irule_oauth_debug_proxy_forwarder \{ $rule_forwarder \}"
+tmsh::create "ltm rule irule_oauth_debug_proxy_strip_https_port \{ $rule_strip_port \}"
+tmsh::create "ltm rule irule_oauth_debug_proxy_capture \{ $rule_capture \}"
+tmsh::create "ltm rule irule_oauth_debug_dashboard \{ $rule_dashboard \}"
+tmsh::create "ltm rule irule_oauth_debug_dns \{ $rule_dns \}"
+
+# --- virtual servers --------------------------------------------------------
+tmsh::create "ltm virtual vs_oauth_debug_dns \
+    description \"OAuth Debug DNS\" \
+    destination ${dns_ip}:domain \
+    ip-protocol udp \
+    mask 255.255.255.255 \
+    profiles replace-all-with \{ udp \{ \} \} \
+    rules \{ irule_oauth_debug_dns \} \
+    source 0.0.0.0/0 \
+    translate-address enabled \
+    translate-port enabled"
+
+# Rule order on the proxy VS: forwarder, (optional) strip port, capture.
+set proxy_rules "irule_oauth_debug_proxy_forwarder"
+if {$strip_port eq "yes"} {
+    append proxy_rules " irule_oauth_debug_proxy_strip_https_port"
+}
+append proxy_rules " irule_oauth_debug_proxy_capture"
+
+tmsh::create "ltm virtual vs_oauth_debug_proxy \
+    description \"OAuth Debug Proxy\" \
+    destination ${proxy_ip}:https \
+    ip-protocol tcp \
+    mask 255.255.255.255 \
+    profiles replace-all-with \{ \
+        clientssl-insecure-compatible \{ context clientside \} \
+        f5-tcp-progressive \{ \} \
+        http \{ \} \
+        oneconnect \{ \} \
+        serverssl-insecure-compatible \{ context serverside \} \
+    \} \
+    rules \{ $proxy_rules \} \
+    serverssl-use-sni disabled \
+    source 0.0.0.0/0 \
+    source-address-translation \{ type automap \} \
+    translate-address enabled \
+    translate-port enabled"
+
+tmsh::create "ltm virtual vs_oauth_debug_dashboard \
+    description \"OAuth Debug Dashboard\" \
+    destination ${dashboard_ip}:https \
+    ip-protocol tcp \
+    mask 255.255.255.255 \
+    profiles replace-all-with \{ \
+        $clientssl \{ context clientside \} \
+        f5-tcp-progressive \{ \} \
+        http \{ \} \
+    \} \
+    rules \{ irule_oauth_debug_dashboard \} \
+    serverssl-use-sni disabled \
+    source 0.0.0.0/0 \
+    translate-address enabled \
+    translate-port enabled"
+            }
+            macro {
+            }
+            presentation {
+section welcome {
+    message intro "This iApp creates everything needed to capture and inspect the OAuth token traffic of the BIG-IP APM OAuth client: a DNS resolver, two data groups, five iRules and three virtual servers (vs_oauth_debug_proxy, vs_oauth_debug_dns and vs_oauth_debug_dashboard). The DNS virtual server answers every query with the address of the proxy virtual server, so the OAuth client sends its traffic to the proxy. The proxy forwards it to the real OAuth server and captures requests, responses and decoded JWTs. The dashboard virtual server shows the captured data and is restricted by source IP address. WARNING: captured data can contain sensitive claims. Use this iApp for troubleshooting only and remove the application service afterwards."
+    message template_version "v1.0.1"
+}
+section vs_proxy {
+    string ip required default "100.64.0.10" validator "IpAddress"
+    message ip_info "IP address of virtual server vs_oauth_debug_proxy. Used only internally on this BIG-IP: the DNS virtual server answers every query with this address so the OAuth client sends its traffic here. It does not need to be routable or reachable from the network."
+    choice resolver default "/Common/f5-aws-dns" display "large" tcl {
+        package require iapp 1.0.0
+        set names [list "/Common/f5-aws-dns"]
+        catch {
+            foreach n [iapp::get_items net dns-resolver] { lappend names $n }
+        }
+        if {[llength $names] < 2} {
+            catch {
+                foreach item [tmsh::get_config net dns-resolver] {
+                    lappend names [tmsh::get_name $item]
+                }
+            }
+        }
+        set out [list]
+        foreach n $names {
+            if {![string match "/*" $n]} { set n "/Common/$n" }
+            if {[string match "*/dns_resolver_oauth_debug" $n]} { continue }
+            if {[lsearch -exact $out $n] < 0} { lappend out $n }
+        }
+        # The presentation expects one item per line, not a Tcl list.
+        return [join [lsort $out] "\n"]
+    }
+    message resolver_info "DNS resolver used by irule_oauth_debug_proxy_forwarder to look up the real IP address of the OAuth server. Default is /Common/f5-aws-dns. It must be able to resolve the OAuth server's hostname, and it must not be dns_resolver_oauth_debug (that resolver points back at this proxy)."
+    choice strip_https_port default "no" { "no", "yes" }
+    message strip_info "Attach irule_oauth_debug_proxy_strip_https_port to vs_oauth_debug_proxy? This iRule removes ':443' from the Host header and from absolute-form request URIs. It is optional and only needed as a workaround for OAuth servers that reject or mishandle an explicit :443. The iRule is always created; this option only controls whether it is attached to the virtual server."
+    string timeout_seconds required default "5"
+    message timeout_info "Maximum time in seconds (1-60) that a request through vs_oauth_debug_proxy may take. If no response arrives within this time, irule_oauth_debug_proxy_capture writes a message to /var/log/ltm; a response that arrives later than this is logged as slow."
+}
+section vs_dns {
+    string ip required default "100.64.0.53" validator "IpAddress"
+    message ip_info "IP address of virtual server vs_oauth_debug_dns. Used only internally on this BIG-IP: it is the name server address of the dns_resolver_oauth_debug resolver. It does not need to be routable or reachable from the network."
+}
+section vs_dashboard {
+    string ip required validator "IpAddress"
+    message ip_info "IP address of virtual server vs_oauth_debug_dashboard. This address MUST be reachable from your network, because this is the virtual server that serves the debug dashboard."
+    choice clientssl_profile default "/Common/clientssl" display "large" tcl {
+        package require iapp 1.0.0
+        set names [list "/Common/clientssl"]
+        catch {
+            foreach n [iapp::get_items ltm profile client-ssl] { lappend names $n }
+        }
+        if {[llength $names] < 2} {
+            catch {
+                foreach item [tmsh::get_config ltm profile client-ssl] {
+                    lappend names [tmsh::get_name $item]
+                }
+            }
+        }
+        set out [list]
+        foreach n $names {
+            if {![string match "/*" $n]} { set n "/Common/$n" }
+            if {[lsearch -exact $out $n] < 0} { lappend out $n }
+        }
+        # The presentation expects one item per line, not a Tcl list.
+        return [join [lsort $out] "\n"]
+    }
+    message ssl_info "Client SSL profile used by vs_oauth_debug_dashboard (full path, e.g. /Common/clientssl)."
+    table allow_sources {
+        string source required display "large"
+    }
+    message allow_info "Source IP addresses and/or networks (e.g. 172.16.0.0/24 or 192.0.2.10) that may access vs_oauth_debug_dashboard. Access is restricted by source IP address using the data group dbg_dashboard_allow. A single address is stored as /32."
+}
+text {
+    welcome "Welcome to the iApp template for OAuth Debug Proxy"
+    welcome.intro "Introduction"
+    welcome.template_version "Template Version"
+
+    vs_proxy "Virtual Server: Proxy"
+    vs_proxy.ip "IP address"
+    vs_proxy.ip_info "Info"
+    vs_proxy.resolver "DNS resolver"
+    vs_proxy.resolver_info "Info"
+    vs_proxy.strip_https_port "Remove :443 from Host header"
+    vs_proxy.strip_info "Info"
+    vs_proxy.timeout_seconds "Request timeout (seconds)"
+    vs_proxy.timeout_info "Info"
+
+    vs_dns "Virtual Server: DNS"
+    vs_dns.ip "IP address"
+    vs_dns.ip_info "Info"
+
+    vs_dashboard "Virtual Server: Dashboard"
+    vs_dashboard.ip "IP address"
+    vs_dashboard.ip_info "Info"
+    vs_dashboard.clientssl_profile "Client SSL profile"
+    vs_dashboard.ssl_info "Info"
+    vs_dashboard.allow_sources "Allowed source addresses or networks"
+    vs_dashboard.allow_sources.source "Source address or network"
+    vs_dashboard.allow_info "Info"
+}
+            }
+            role-acl none
+            run-as none
+        }
+    }
+    description "OAuth debug proxy v1.0.1: DNS resolver, data groups, iRules and virtual servers for capturing OAuth token traffic"
+    ignore-verification false
+    requires-bigip-version-max none
+    requires-bigip-version-min 17.0.0
+    requires-modules { ltm }
+    signing-key none
+    tmpl-checksum none
+    tmpl-signature none
+}
