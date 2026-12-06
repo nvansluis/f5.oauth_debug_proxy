@@ -1,0 +1,401 @@
+# Version: 1.0.1
+# Last Modified: 6 December 2026
+# Author: Niels van Sluis, <nvansluis@gmail.com>
+#
+# This Sample Software provided by the author is for illustrative
+# purposes only which provides customers with programming information
+# regarding the products. This software is supplied "AS IS" without any
+# warranties and support.
+#
+# The author assumes no responsibility or liability for the use of the
+# software, conveys no license or title under any patent, copyright, or
+# mask work right to the product.
+#
+# The author reserves the right to make changes in the software without
+# notification. The author also make no representation or warranty that
+# such application will be suitable for the specified use without
+# further testing or modification.
+#-----------------------------------------------------------------------
+when HTTP_REQUEST {
+
+    if { [HTTP::path] eq "/oauth-status" } {
+
+        # --------------------------------------------------
+        # Session validation
+        # --------------------------------------------------
+
+        if { [catch { set sid [ACCESS::session sid] }] || $sid eq "" } {
+            HTTP::respond 401 content "No active APM session."
+            return
+        }
+
+        if { ![ACCESS::session exists -state_allow -sid $sid] } {
+            HTTP::respond 401 content "No authenticated APM session."
+            return
+        }
+
+        # --------------------------------------------------
+        # HTML escaping helper
+        # --------------------------------------------------
+
+        set html {
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BIG-IP OAuth Status</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    padding: 30px;
+    background: #101827;
+    color: #e5e7eb;
+    font-family: Arial, sans-serif;
+}
+.container { max-width: 1150px; margin: auto; }
+h1 { margin-bottom: 5px; color: #fff; }
+h2 {
+    color: #60a5fa;
+    font-size: 18px;
+    border-bottom: 1px solid #374151;
+    padding-bottom: 10px;
+}
+.subtitle { color: #9ca3af; margin-bottom: 25px; }
+.status {
+    display: inline-block;
+    padding: 8px 14px;
+    background: #064e3b;
+    color: #6ee7b7;
+    border-radius: 6px;
+    font-weight: bold;
+    margin-bottom: 20px;
+}
+.panel {
+    background: #1f2937;
+    border: 1px solid #374151;
+    border-radius: 10px;
+    padding: 20px;
+    margin-bottom: 20px;
+}
+table { width: 100%; border-collapse: collapse; }
+td {
+    padding: 10px 8px;
+    border-bottom: 1px solid #374151;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}
+td:first-child { width: 32%; color: #9ca3af; }
+code {
+    color: #a7f3d0;
+    font-family: Consolas, monospace;
+    overflow-wrap: anywhere;
+}
+.good { color: #6ee7b7; }
+.warning { color: #fbbf24; }
+.footer { color: #6b7280; font-size: 12px; margin-top: 30px; }
+.status-container {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+}
+
+.status {
+    display: inline-block;
+    padding: 8px 14px;
+    background: #064e3b;
+    color: #6ee7b7;
+    border-radius: 6px;
+    font-weight: bold;
+    margin-bottom: 0;
+}
+
+.logout {
+    display: inline-block;
+    padding: 8px 16px;
+    background: #991b1b;
+    color: #fff;
+    border-radius: 6px;
+    font-weight: bold;
+    font-size: 13px;
+    text-decoration: none;
+    transition: background 0.2s ease;
+}
+
+.logout:hover {
+    background: #dc2626;
+}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>BIG-IP OAuth Status</h1>
+<div class="subtitle">Access Policy Manager | OAuth / OpenID Connect Diagnostics</div>
+<div class="status-container">
+    <div class="status">● AUTHENTICATED</div>
+    <a class="logout" href="/vdesk/hangup.php3">
+        ↪ Logout
+    </a>
+</div>
+}
+
+        # --------------------------------------------------
+        # Session information
+        # --------------------------------------------------
+
+        append html {
+<div class="panel">
+<h2>1. APM Session Overview</h2>
+<table>
+}
+
+        set sid_length [string length $sid]
+        set sid_display "Available (masked, $sid_length characters)"
+
+        set session_rows [list \
+            "Session ID" $sid_display \
+            "Username" "session.logon.last.username" \
+            "Client IP" "session.user.clientip" \
+            "User Agent" "session.user.agent" \
+            "Session Listener" "session.server.listener.name" \
+            "Landing URI" "session.server.landinguri" \
+            "Session Creation Time" "session.user.starttime" \
+        ]
+
+        foreach {label key} $session_rows {
+
+            if { $key eq $sid_display } {
+                set value $key
+            } else {
+                set value ""
+                catch {
+                    set value [ACCESS::session data get -sid $sid $key]
+                }
+            }
+
+            if { $value eq "" } {
+                set value "Not available"
+            }
+
+            set value [string map [list \
+                "&" "&amp;" "<" "&lt;" ">" "&gt;" \
+                "\"" "&quot;" "'" "'" \
+            ] $value]
+
+            append html "<tr><td>$label</td><td><code>$value</code></td></tr>"
+        }
+
+        append html {
+</table>
+</div>
+
+<div class="panel">
+<h2>2. OAuth / OpenID Connect</h2>
+<table>
+}
+
+        set oauth_rows [list \
+            "OAuth Client ID" "session.oauth.client.last.client_id" \
+            "OAuth Scope" "session.oauth.client.last.scope" \
+            "Issuer (iss)" "session.oauth.client.last.id_token.iss" \
+            "Subject (sub)" "session.oauth.client.last.id_token.sub" \
+            "Audience (aud)" "session.oauth.client.last.id_token.aud" \
+            "Authentication Time (auth_time)" "session.oauth.client.last.id_token.auth_time" \
+            "Token Issued At (iat)" "session.oauth.client.last.id_token.iat" \
+            "Token Expiration (exp)" "session.oauth.client.last.id_token.exp" \
+        ]
+
+        set token_exp ""
+
+        foreach {label key} $oauth_rows {
+
+            set value ""
+            catch {
+                set value [ACCESS::session data get -sid $sid $key]
+            }
+
+            if { $key eq "session.oauth.client.last.id_token.exp" } {
+                set token_exp $value
+            }
+
+            if { $value eq "" } {
+                set value "Not available"
+            }
+
+            set value [string map [list \
+                "&" "&amp;" "<" "&lt;" ">" "&gt;" \
+                "\"" "&quot;" "'" "'" \
+            ] $value]
+
+            append html "<tr><td>$label</td><td><code>$value</code></td></tr>"
+        }
+
+        # --------------------------------------------------
+        # Token expiration countdown
+        # --------------------------------------------------
+
+        set expiry_status "Not available"
+
+        if { $token_exp ne "" && [string is integer -strict $token_exp] } {
+
+            set now [clock seconds]
+            set remaining [expr {$token_exp - $now}]
+
+            if { $remaining > 0 } {
+                set days [expr {$remaining / 86400}]
+                set hours [expr {($remaining % 86400) / 3600}]
+                set minutes [expr {($remaining % 3600) / 60}]
+                set seconds [expr {$remaining % 60}]
+
+                set expiry_status "Valid - $days days, $hours hours, $minutes minutes, $seconds seconds remaining"
+            } else {
+                set expiry_status "Expired"
+            }
+        }
+
+        set expiry_status [string map [list \
+            "&" "&amp;" "<" "&lt;" ">" "&gt;" \
+            "\"" "&quot;" "'" "'" \
+        ] $expiry_status]
+
+        append html "<tr><td>ID Token Status</td><td><code>$expiry_status</code></td></tr>"
+
+        append html {
+</table>
+</div>
+
+<div class="panel">
+<h2>3. OpenID Connect Claims</h2>
+<table>
+}
+
+        set claim_rows [list \
+            "Name" "session.oauth.client.last.id_token.name" \
+            "Email" "session.oauth.client.last.id_token.email" \
+            "Email Verified" "session.oauth.client.last.id_token.email_verified" \
+            "Preferred Username" "session.oauth.client.last.id_token.preferred_username" \
+            "Groups" "session.oauth.client.last.id_token.groups" \
+            "Given Name" "session.oauth.client.last.id_token.given_name" \
+            "Family Name" "session.oauth.client.last.id_token.family_name" \
+            "Locale" "session.oauth.client.last.id_token.locale" \
+        ]
+
+        foreach {label key} $claim_rows {
+
+            set value ""
+            catch {
+                set value [ACCESS::session data get -sid $sid $key]
+            }
+
+            if { $value eq "" } {
+                set value "Not available"
+            }
+
+            set value [string map [list \
+                "&" "&amp;" "<" "&lt;" ">" "&gt;" \
+                "\"" "&quot;" "'" "'" \
+            ] $value]
+
+            append html "<tr><td>$label</td><td><code>$value</code></td></tr>"
+        }
+
+        append html {
+</table>
+</div>
+
+<div class="panel">
+<h2>4. Custom APM Session Variables</h2>
+<table>
+}
+
+        # Add your own custom session variable names here.
+        set custom_rows [list \
+            "Custom Variable 1" "session.custom.variable1" \
+            "Custom Variable 2" "session.custom.variable2" \
+            "Custom Variable 3" "session.custom.variable3" \
+        ]
+
+        foreach {label key} $custom_rows {
+
+            set value ""
+            catch {
+                set value [ACCESS::session data get -sid $sid $key]
+            }
+
+            if { $value eq "" } {
+                set value "Not available"
+            }
+
+            set value [string map [list \
+                "&" "&amp;" "<" "&lt;" ">" "&gt;" \
+                "\"" "&quot;" "'" "'" \
+            ] $value]
+
+            append html "<tr><td>$label</td><td><code>$value</code></td></tr>"
+        }
+
+        append html {
+</table>
+</div>
+
+<div class="panel">
+<h2>5. Current HTTP Request</h2>
+<table>
+}
+
+        set request_rows [list \
+            "Virtual Server" [virtual name] \
+            "Client IP" [IP::client_addr] \
+            "HTTP Host" [HTTP::host] \
+            "Request URI" [HTTP::uri] \
+            "HTTP Method" [HTTP::method] \
+            "User Agent" [HTTP::header value "User-Agent"] \
+            "X-Forwarded-For" [HTTP::header value "X-Forwarded-For"] \
+            "X-Forwarded-Proto" [HTTP::header value "X-Forwarded-Proto"] \
+        ]
+
+        foreach {label value} $request_rows {
+
+            if { $value eq "" } {
+                set value "Not available"
+            }
+
+            set value [string map [list \
+                "&" "&amp;" "<" "&lt;" ">" "&gt;" \
+                "\"" "&quot;" "'" "'" \
+            ] $value]
+
+            append html "<tr><td>$label</td><td><code>$value</code></td></tr>"
+        }
+
+        append html {
+</table>
+</div>
+
+<div class="footer">
+BIG-IP APM OAuth Diagnostics Dashboard<br>
+Read-only | Sensitive credentials and tokens are intentionally hidden.
+</div>
+</div>
+</body>
+</html>
+}
+
+        HTTP::respond 200 content $html \
+            "Content-Type" "text/html; charset=utf-8" \
+            "Cache-Control" "no-store, no-cache, must-revalidate" \
+            "Pragma" "no-cache" \
+            "X-Content-Type-Options" "nosniff"
+
+        return
+    }
+}
+
+when ACCESS_POLICY_COMPLETED {
+    if { [ACCESS::policy result] eq "allow" } {
+        ACCESS::respond 302 Location "/oauth-status"
+    }
+}
