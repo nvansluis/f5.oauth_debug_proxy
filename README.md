@@ -264,4 +264,4 @@ The forwarder additionally logs `oauth route: no usable IP address for '<host>'`
 
 | Version | Notes |
 |---|---|
-| v1.0.0 | First release: resolver, data groups, five iRules, three virtual servers, selectable upstream resolver and Client SSL profile, optional `:443` stripping, timeout logging. |
+| v1.0.1 | First release: resolver, data groups, five iRules, three virtual servers, selectable upstream resolver and Client SSL profile, optional `:443` stripping, timeout logging. |
