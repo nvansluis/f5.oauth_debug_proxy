@@ -5,6 +5,8 @@
 
 An iApp template that builds a self-contained debugging setup for the OAuth/OpenID Connect traffic of the **BIG-IP APM OAuth client**. It puts a transparent HTTPS proxy between APM and your OAuth server (for example Authentik, Keycloak or Entra ID), captures every request and response, decodes the JWTs it sees, and shows everything on a dark web dashboard.
 
+> **Two variants:** this repository contains the classic iApp template (`oauth_debug_proxy.tmpl`) and a FAST/AS3 template (`oauth_debug_proxy.yaml`). iApps are deprecated by F5, so the FAST variant is the one to use on newer systems. See [FAST template](#fast-template-as3).
+
 > **Warning**
 > The captured data can contain sensitive claims (user names, e-mail addresses, group memberships). The proxy also skips certificate validation towards the OAuth server. Use this iApp for troubleshooting only, and delete the application service when you are done.
 
@@ -23,6 +25,7 @@ An iApp template that builds a self-contained debugging setup for the OAuth/Open
 - [Security notes](#security-notes)
 - [Troubleshooting](#troubleshooting)
 - [Limitations](#limitations)
+- [FAST template (AS3)](#fast-template-as3)
 - [Removal](#removal)
 
 ---
@@ -252,6 +255,41 @@ The forwarder additionally logs `oauth route: no usable IP address for '<host>'`
 
 ---
 
+## FAST template (AS3)
+
+`oauth_debug_proxy.yaml` builds the same setup as a FAST template, which deploys an AS3 declaration. It is also provided as `oauth_debug.zip`, a ready-to-import template set.
+
+### Differences with the iApp
+
+| Topic | iApp | FAST template |
+|---|---|---|
+| DNS resolver `dns_resolver_oauth_debug` | Created by the iApp | **Not created.** AS3 has no class for `net dns-resolver`; create it manually (see below). |
+| Object location | `/Common/<service>.app/` | `/<tenant>/<application>/` (defaults `oauth_debug` and `oauth_debug_proxy`) |
+| Input form | Four sections | One form; fields are prefixed `Proxy:`, `DNS:` and `Dashboard:` |
+| Resolver and Client SSL profile lists | Built with Tcl | `enumFromBigip` drop-downs |
+| Allowed sources | A table | An array of addresses or networks |
+| Checks | Tcl code at deployment | JSON schema (IPv4 format, timeout 1-60, at least one allowed source). The resolver is not checked for existence |
+| Several instances | One per BIG-IP | One per BIG-IP in practice, because the debug resolver and its static answers are shared |
+
+The iRules, data groups, virtual servers and fixed object names are the same as in the iApp.
+
+### Install and deploy
+
+1. Make sure AS3 and FAST are installed on the BIG-IP.
+2. In **FAST > Templates > Import**, upload `oauth_debug.zip` (or add `oauth_debug_proxy.yaml` to a template set of your own).
+3. Select **oauth_debug/oauth_debug_proxy**, fill in the form and deploy.
+4. Create the DNS resolver with tmsh. Replace `100.64.0.53` if you chose another DNS address:
+
+```
+tmsh create net dns-resolver dns_resolver_oauth_debug cache-size 10bytes \
+    forward-zones add { . { nameservers add { 100.64.0.53:domain { } } } } \
+    randomize-query-name-case no route-domain 0 use-ipv6 no use-tcp no
+```
+
+5. Assign `dns_resolver_oauth_debug` to the APM OAuth client, as described in [Installation](#installation).
+
+To remove the setup, delete the FAST application and then the resolver (`tmsh delete net dns-resolver dns_resolver_oauth_debug`).
+
 ## Removal
 
 1. In the APM configuration, switch the OAuth client back to its normal DNS resolver and apply the access policy.
@@ -264,4 +302,5 @@ The forwarder additionally logs `oauth route: no usable IP address for '<host>'`
 
 | Version | Notes |
 |---|---|
-| v1.0.1 | First release: resolver, data groups, five iRules, three virtual servers, selectable upstream resolver and Client SSL profile, optional `:443` stripping, timeout logging. |
+| v1.0.1 | Added author, version and disclaimer header to the template and all iRules. Added a FAST/AS3 template. |
+| v1.0.0 | First release: resolver, data groups, five iRules, three virtual servers, selectable upstream resolver and Client SSL profile, optional `:443` stripping, timeout logging. |
